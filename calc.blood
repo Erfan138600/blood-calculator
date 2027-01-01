@@ -1,0 +1,684 @@
+﻿namespace calculator.calc
+
+/// Most significant digits kept while typing and while formatting results.
+pub const MAX_DIGITS: u64 = 15
+
+/// Immediate-execution calculator state. Plain old data: safe to copy, serialize and test.
+///
+/// `op` codes: 0 none, 1 add, 2 subtract, 3 multiply, 4 divide.
+@derive(Copy, Eq) pub struct Calc {
+    text: [u8; 24] = [0u8; 24]
+    len: u64 = 0
+    acc: f64 = 0.0
+    entry: f64 = 0.0
+    op: u8 = 0
+    last_op: u8 = 0
+    last_rhs: f64 = 0.0
+    fresh: bool = true
+    entry_valid: bool = true
+    error: bool = false
+    hist: [u8; 56] = [0u8; 56]
+    hist_len: u64 = 0
+}
+
+@derive(Copy) struct Buf {
+    b: [u8; 24] = [0u8; 24]
+    n: u64 = 0
+}
+
+/// A brand-new calculator showing `0`.
+pub fn Calc.start() -> Calc {
+    let c = Calc { len: 1, fresh: true, entry_valid: true }
+    c.text[0] = '0'
+    c
+}
+
+/// The main display line: the number being typed or the current result.
+pub fn display(c: Calc) -> str {
+    if c.error { return "Error" }
+    std.text.from_utf8_slice(c.text[..c.len]) ?? "0"
+}
+
+/// The expression line above the display (`12 × 7 =`), empty when there is none.
+pub fn history(c: Calc) -> str {
+    if c.hist_len == 0 { return "" }
+    std.text.from_utf8_slice(c.hist[..c.hist_len]) ?? ""
+}
+
+/// Pending operator code (0 none, 1 add, 2 subtract, 3 multiply, 4 divide).
+pub fn pending(c: Calc) -> u8 { c.op }
+
+/// Whether the calculator is showing an error such as division by zero.
+pub fn failed(c: Calc) -> bool { c.error }
+
+// ---------------------------------------------------------------- formatting
+
+priv fn pow10(e: i64) -> f64 { std.f64.pow(10.0, e.to_f64()) }
+
+priv fn pow10_u64(n: u64) -> u64 {
+    let r: u64 = 1
+    let i: u64 = 0
+    while i < n { r *= 10; i += 1 }
+    r
+}
+
+priv fn push_b(mut b: Buf, ch: u8) {
+    if b.n < 24 { b.b[b.n] = ch; b.n += 1 }
+}
+
+priv fn push_b_str(mut b: Buf, s: str) {
+    let i: u64 = 0
+    while i < s.len() { push_b(mut b, std.text.byte(s, i)); i += 1 }
+}
+
+/// Format into an ASCII byte buffer: up to 12 significant digits, trailing zeros trimmed,
+/// scientific notation outside `[1e-6, 1e12)`.
+priv fn fmt_buf(x: f64) -> Buf {
+    let out = Buf {}
+    if !std.f64.is_finite(x) { push_b_str(mut out, "Error"); return out }
+    if x == 0.0 { push_b(mut out, '0'); return out }
+    let neg = x < 0.0
+    let a = std.f64.abs(x)
+    let e = std.f64.floor(std.f64.log10(a)).to_i64()
+    let m = a / pow10(e)
+    let sig = std.f64.round(m * 1.0e11).to_u64()
+    if sig >= 1_000_000_000_000 {
+        sig = 100_000_000_000
+        e += 1
+    } else if sig < 100_000_000_000 {
+        sig = sig * 10
+        e -= 1
+    }
+    if neg { push_b(mut out, '-') }
+    if e >= 12 || e <= -7 {
+        push_b(mut out, '0' + ((sig / 100_000_000_000) % 10).to_u8())
+        let frac = sig % 100_000_000_000
+        let last: u64 = 0
+        let j: u64 = 0
+        while j < 11 {
+            let dg = (frac / pow10_u64(10 - j)) % 10
+            if dg != 0 { last = j + 1 }
+            j += 1
+        }
+        if last > 0 {
+            push_b(mut out, '.')
+            let k: u64 = 0
+            while k < last {
+                let dg = (frac / pow10_u64(10 - k)) % 10
+                push_b(mut out, '0' + dg.to_u8())
+                k += 1
+            }
+        }
+        push_b(mut out, 'e')
+        let ee = if e < 0 { -e } else { e }
+        push_b(mut out, if e < 0 { '-' } else { '+' })
+        if ee >= 100 { push_b(mut out, '0' + (ee / 100).to_u8()) }
+        let two = ee % 100
+        push_b(mut out, '0' + (two / 10).to_u8())
+        push_b(mut out, '0' + (two % 10).to_u8())
+    } else if e >= 0 {
+        let int_digits = (e + 1).to_u64()
+        let i: u64 = 0
+        while i < int_digits {
+            let dg = (sig / pow10_u64(11 - i)) % 10
+            push_b(mut out, '0' + dg.to_u8())
+            i += 1
+        }
+        let last: u64 = int_digits
+        let j: u64 = int_digits
+        while j < 12 {
+            let dg = (sig / pow10_u64(11 - j)) % 10
+            if dg != 0 { last = j + 1 }
+            j += 1
+        }
+        if last > int_digits {
+            push_b(mut out, '.')
+            let k: u64 = int_digits
+            while k < last {
+                let dg = (sig / pow10_u64(11 - k)) % 10
+                push_b(mut out, '0' + dg.to_u8())
+                k += 1
+            }
+        }
+    } else {
+        push_b(mut out, '0')
+        push_b(mut out, '.')
+        let zeros = (-e - 1).to_u64()
+        let z: u64 = 0
+        while z < zeros { push_b(mut out, '0'); z += 1 }
+        let last: u64 = 0
+        let j: u64 = 0
+        while j < 12 {
+            let dg = (sig / pow10_u64(11 - j)) % 10
+            if dg != 0 { last = j + 1 }
+            j += 1
+        }
+        let k: u64 = 0
+        while k < last {
+            let dg = (sig / pow10_u64(11 - k)) % 10
+            push_b(mut out, '0' + dg.to_u8())
+            k += 1
+        }
+    }
+    out
+}
+
+/// Human-friendly number text: `0.1 + 0.2` shows `0.3`, huge and tiny values go scientific.
+priv fn format_number(x: f64) -> str {
+    let b = fmt_buf(x)
+    std.text.from_utf8_slice(b.b[..b.n]) ?? "Error"
+}
+
+// ------------------------------------------------------------ internal edits
+
+priv fn hist_clear(mut r: Calc) { r.hist_len = 0 }
+
+priv fn hist_push(mut r: Calc, ch: u8) {
+    if r.hist_len < 56 { r.hist[r.hist_len] = ch; r.hist_len += 1 }
+}
+
+priv fn hist_push_str(mut r: Calc, s: str) {
+    let i: u64 = 0
+    while i < s.len() { hist_push(mut r, std.text.byte(s, i)); i += 1 }
+}
+
+priv fn hist_push_num(mut r: Calc, x: f64) {
+    let b = fmt_buf(x)
+    let i: u64 = 0
+    while i < b.n { hist_push(mut r, b.b[i]); i += 1 }
+}
+
+/// Operators in the expression line use their real math glyphs (UTF-8).
+priv fn hist_push_op(mut r: Calc, op: u8) {
+    if op == 1 { hist_push(mut r, '+') }
+    else if op == 2 { hist_push(mut r, '-') }
+    else if op == 3 { hist_push(mut r, 0xC3); hist_push(mut r, 0x97) }
+    else { hist_push(mut r, 0xC3); hist_push(mut r, 0xB7) }
+}
+
+priv fn set_display(mut r: Calc, x: f64) {
+    let b = fmt_buf(x)
+    r.len = b.n
+    let i: u64 = 0
+    while i < b.n { r.text[i] = b.b[i]; i += 1 }
+    r.entry = x
+}
+
+priv fn set_error(mut r: Calc) {
+    r.error = true
+    r.len = 5
+    r.text[0] = 'E'
+    r.text[1] = 'r'
+    r.text[2] = 'r'
+    r.text[3] = 'o'
+    r.text[4] = 'r'
+    r.entry = 0.0
+    r.acc = 0.0
+    r.op = 0
+    r.last_op = 0
+    r.fresh = true
+    r.entry_valid = false
+}
+
+priv fn parse_entry(r: Calc) -> f64 {
+    let i: u64 = 0
+    let neg = false
+    if r.len > 0 && r.text[0] == '-' { neg = true; i = 1 }
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_n: u64 = 0
+    let in_frac = false
+    while i < r.len {
+        let ch = r.text[i]
+        if ch == '.' { in_frac = true }
+        else if ch >= '0' && ch <= '9' {
+            let d = (ch - '0').to_f64()
+            if in_frac { frac_part = frac_part * 10.0 + d; frac_n += 1 }
+            else { int_part = int_part * 10.0 + d }
+        }
+        i += 1
+    }
+    let v = int_part + frac_part / pow10(frac_n.to_i64())
+    if neg { -v } else { v }
+}
+
+/// Significant typed digits, ignoring a sign and the leading `0` of `0.x`.
+priv fn digit_count(r: Calc) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    if r.len > 0 && r.text[0] == '-' { i = 1 }
+    if i + 1 < r.len && r.text[i] == '0' && r.text[i + 1] == '.' { i += 2 }
+    while i < r.len {
+        if r.text[i] >= '0' && r.text[i] <= '9' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn has_dot(r: Calc) -> bool {
+    let i: u64 = 0
+    while i < r.len {
+        if r.text[i] == '.' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn buf_push(mut r: Calc, ch: u8) {
+    if r.len < 24 { r.text[r.len] = ch; r.len += 1 }
+}
+
+/// Applies `a op b`, refusing division by zero and non-finite overflow.
+priv fn apply(a: f64, b: f64, op: u8) -> Option<f64> {
+    let v: f64 = 0.0
+    if op == 1 { v = a + b }
+    else if op == 2 { v = a - b }
+    else if op == 3 { v = a * b }
+    else if b == 0.0 { return .None }
+    else { v = a / b }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+// ------------------------------------------------------------------- keypad
+
+/// Clears everything, including the expression line.
+pub fn press_clear(c: Calc) -> Calc { Calc.start() }
+
+/// Types a digit `d` (0-9). Starts a new entry after an operator or a result.
+pub fn press_digit(c: Calc, d: u8) -> Calc {
+    let r = if c.error { Calc.start() } else { c }
+    if r.fresh {
+        if r.op == 0 { r.last_op = 0; hist_clear(mut r) }
+        r.len = 0
+        r.fresh = false
+        r.entry_valid = true
+    } else if r.len == 1 && r.text[0] == '0' {
+        r.len = 0
+    }
+    if digit_count(r) >= MAX_DIGITS { r.entry = parse_entry(r); return r }
+    if r.len == 0 && d == 0 {
+        r.text[0] = '0'
+        r.len = 1
+    } else if r.len < 24 {
+        buf_push(mut r, '0' + d)
+    }
+    r.entry = parse_entry(r)
+    r
+}
+
+/// Types a decimal point. Only one is allowed per entry.
+pub fn press_dot(c: Calc) -> Calc {
+    let r = if c.error { Calc.start() } else { c }
+    if r.fresh {
+        if r.op == 0 { r.last_op = 0; hist_clear(mut r) }
+        r.len = 1
+        r.text[0] = '0'
+        r.fresh = false
+        r.entry_valid = true
+    }
+    if has_dot(r) { return r }
+    if r.len < 24 { buf_push(mut r, '.') }
+    r.entry = parse_entry(r)
+    r
+}
+
+/// Toggles the sign of the current entry.
+pub fn press_negate(c: Calc) -> Calc {
+    let r = c
+    if r.error { return r }
+    if !r.entry_valid {
+        let b = fmt_buf(-r.acc)
+        r.len = b.n
+        let k: u64 = 0
+        while k < b.n { r.text[k] = b.b[k]; k += 1 }
+        r.entry = -r.acc
+        r.entry_valid = true
+        r.fresh = false
+        return r
+    }
+    if r.len == 1 && r.text[0] == '0' { return r }
+    if r.text[0] == '-' {
+        let i: u64 = 1
+        while i < r.len { r.text[i - 1] = r.text[i]; i += 1 }
+        r.len -= 1
+    } else if r.len < 24 {
+        let i: u64 = r.len
+        while i > 0 { r.text[i] = r.text[i - 1]; i -= 1 }
+        r.text[0] = '-'
+        r.len += 1
+    }
+    r.entry = parse_entry(r)
+    r
+}
+
+/// Removes the last typed character.
+pub fn press_backspace(c: Calc) -> Calc {
+    let r = if c.error { Calc.start() } else { c }
+    if r.fresh || !r.entry_valid { return r }
+    if r.len <= 1 {
+        r.len = 1
+        r.text[0] = '0'
+        r.entry = 0.0
+        return r
+    }
+    r.len -= 1
+    if r.len == 1 && r.text[0] == '-' {
+        r.text[0] = '0'
+        r.entry = 0.0
+        return r
+    }
+    r.entry = parse_entry(r)
+    r
+}
+
+/// Percent key: for `+` and `-` the entry becomes that percentage of the accumulator
+/// (`200 + 10 % =` gives `220`); for `×`, `÷` and a bare entry it simply divides by 100.
+pub fn press_percent(c: Calc) -> Calc {
+    let r = c
+    if r.error { return r }
+    let base = if r.entry_valid { r.entry } else { r.acc }
+    let v = if (r.op == 1 || r.op == 2) && r.entry_valid { r.acc * base / 100.0 } else { base / 100.0 }
+    set_display(mut r, v)
+    r.fresh = true
+    r.entry_valid = true
+    r
+}
+
+/// Applies a pending operator before starting the next one (left-to-right evaluation).
+pub fn press_op(c: Calc, op: u8) -> Calc {
+    let r = c
+    if r.error || op == 0 || op > 4 { return r }
+    let mut_hist_left: f64 = 0.0
+    let mut_hist_rhs: f64 = 0.0
+    let mut_hist_op: u8 = op
+    if r.op != 0 && r.entry_valid {
+        let left = r.acc
+        let rhs = r.entry
+        let res = apply(left, rhs, r.op)
+        match res {
+            .Some(v) => {
+                r.acc = v
+                set_display(mut r, v)
+            }
+            .None => {
+                mut_hist_left = left
+                mut_hist_rhs = rhs
+                mut_hist_op = r.op
+                hist_clear(mut r)
+                hist_push_num(mut r, mut_hist_left)
+                hist_push(mut r, ' ')
+                hist_push_op(mut r, mut_hist_op)
+                hist_push(mut r, ' ')
+                hist_push_num(mut r, mut_hist_rhs)
+                hist_push_str(mut r, " =")
+                set_error(mut r)
+                return r
+            }
+        }
+    } else if r.op == 0 {
+        r.acc = if r.entry_valid { r.entry } else { r.acc }
+    }
+    r.op = op
+    r.last_op = 0
+    r.fresh = true
+    r.entry_valid = false
+    hist_clear(mut r)
+    hist_push_num(mut r, r.acc)
+    hist_push(mut r, ' ')
+    hist_push_op(mut r, op)
+    r
+}
+
+/// Evaluates the pending operation; pressing it again repeats the last operation.
+pub fn press_equals(c: Calc) -> Calc {
+    let r = c
+    if r.error { return r }
+    if r.op != 0 {
+        let left = r.acc
+        let rhs = if r.entry_valid { r.entry } else { r.acc }
+        let op = r.op
+        hist_clear(mut r)
+        hist_push_num(mut r, left)
+        hist_push(mut r, ' ')
+        hist_push_op(mut r, op)
+        hist_push(mut r, ' ')
+        hist_push_num(mut r, rhs)
+        hist_push_str(mut r, " =")
+        match apply(left, rhs, op) {
+            .Some(v) => {
+                r.acc = v
+                r.last_op = op
+                r.last_rhs = rhs
+                r.op = 0
+                r.fresh = true
+                r.entry_valid = true
+                set_display(mut r, v)
+            }
+            .None => set_error(mut r)
+        }
+        return r
+    }
+    if r.last_op != 0 {
+        let left = if r.entry_valid { r.entry } else { r.acc }
+        let rhs = r.last_rhs
+        let op = r.last_op
+        hist_clear(mut r)
+        hist_push_num(mut r, left)
+        hist_push(mut r, ' ')
+        hist_push_op(mut r, op)
+        hist_push(mut r, ' ')
+        hist_push_num(mut r, rhs)
+        hist_push_str(mut r, " =")
+        match apply(left, rhs, op) {
+            .Some(v) => {
+                r.acc = v
+                set_display(mut r, v)
+                r.fresh = true
+                r.entry_valid = true
+            }
+            .None => set_error(mut r)
+        }
+        return r
+    }
+    hist_clear(mut r)
+    hist_push_num(mut r, r.entry)
+    hist_push_str(mut r, " =")
+    r.fresh = true
+    r.entry_valid = true
+    r
+}
+
+// -------------------------------------------------------------------- tests
+
+/// Feeds a compact script of key presses: digits, `.`, `+ - * /`, `=`, `%`, `~` (negate),
+/// `<` (backspace) and `c` (clear). Used by the tests below.
+priv fn feed(c: Calc, keys: str) -> Calc {
+    let r = c
+    let i: u64 = 0
+    while i < keys.len() {
+        let ch = std.text.byte(keys, i)
+        if ch >= '0' && ch <= '9' { r = press_digit(r, ch - '0') }
+        else if ch == '.' { r = press_dot(r) }
+        else if ch == '+' { r = press_op(r, 1) }
+        else if ch == '-' { r = press_op(r, 2) }
+        else if ch == '*' { r = press_op(r, 3) }
+        else if ch == '/' { r = press_op(r, 4) }
+        else if ch == '=' { r = press_equals(r) }
+        else if ch == '%' { r = press_percent(r) }
+        else if ch == '~' { r = press_negate(r) }
+        else if ch == '<' { r = press_backspace(r) }
+        else if ch == 'c' { r = press_clear(r) }
+        i += 1
+    }
+    r
+}
+
+priv fn show(keys: str) -> str { display(feed(Calc.start(), keys)) }
+
+test "fresh calculator shows zero" {
+    let c = Calc.start()
+    assert display(c) == "0"
+    assert history(c) == ""
+    assert pending(c) == 0
+    assert !failed(c)
+}
+
+test "digits type a number and skip leading zeros" {
+    assert show("123") == "123"
+    assert show("0005") == "5"
+    assert show("0") == "0"
+    assert show("10203") == "10203"
+}
+
+test "decimal point entry" {
+    assert show("1.5") == "1.5"
+    assert show("0.5") == "0.5"
+    assert show(".75") == "0.75"
+    assert show("12.34.56") == "12.3456"
+    assert show("7.") == "7."
+    assert show(".5+0.25=") == "0.75"
+}
+
+test "fifteen digits cap the entry" {
+    assert show("1234567890123456") == "123456789012345"
+    assert show("0.12345678901234567") == "0.123456789012345"
+}
+
+test "addition and subtraction" {
+    assert show("12+7=") == "19"
+    assert show("9-12=") == "-3"
+    assert show("5+5-20=") == "-10"
+}
+
+test "multiplication and division" {
+    assert show("6*7=") == "42"
+    assert show("1/8=") == "0.125"
+    assert show("8/2*3=") == "12"
+}
+
+test "left-to-right chaining" {
+    assert show("2+3*4=") == "20"
+    assert show("10-2-3=") == "5"
+    assert show("100/5/2=") == "10"
+}
+
+test "floating point display is rounded to twelve digits" {
+    assert show("0.1+0.2=") == "0.3"
+    assert show("1/3=") == "0.333333333333"
+    assert show("2/3=") == "0.666666666667"
+    assert show("1.005*100=") == "100.5"
+    assert format_number(0.30000000000000004) == "0.3"
+    assert format_number(4.0) == "4"
+    assert format_number(-2.5) == "-2.5"
+    assert format_number(100.0) == "100"
+    assert format_number(0.000001) == "0.000001"
+    assert format_number(0.0000001) == "1e-07"
+    assert format_number(1.0e15) == "1e+15"
+    assert format_number(1234567890123456.0) == "1.23456789012e+15"
+}
+
+test "operator glyphs appear in the history line" {
+    let c = feed(Calc.start(), "12+7=")
+    assert history(c) == "12 + 7 ="
+    let m = feed(Calc.start(), "6*7=")
+    assert history(m) == "6 × 7 ="
+    let d = feed(Calc.start(), "8/2=")
+    assert history(d) == "8 ÷ 2 ="
+}
+
+test "history shows the pending operation while typing" {
+    let c = feed(Calc.start(), "12+")
+    assert display(c) == "12"
+    assert history(c) == "12 +"
+    assert pending(c) == 1
+    let d = feed(c, "7")
+    assert display(d) == "7"
+    assert history(d) == "12 +"
+}
+
+test "division by zero shows Error and the next digit starts over" {
+    let c = feed(Calc.start(), "5/0=")
+    assert display(c) == "Error"
+    assert failed(c)
+    assert history(c) == "5 ÷ 0 ="
+    let d = press_digit(c, 7)
+    assert display(d) == "7"
+    assert !failed(d)
+    assert history(d) == ""
+    assert show("0/0=") == "Error"
+}
+
+test "operations after an error are ignored until cleared or retyped" {
+    let c = feed(Calc.start(), "5/0=")
+    assert display(feed(c, "+")) == "Error"
+    assert display(feed(c, "c")) == "0"
+    assert display(feed(c, "<")) == "0"
+}
+
+test "negate toggles the sign" {
+    assert show("5~") == "-5"
+    assert show("5~~") == "5"
+    assert show("5~+3=") == "-2"
+    assert show("0~") == "0"
+    assert show("2+3~=") == "-1"
+    assert show("5-~=") == "10"
+}
+
+test "percent divides the entry by one hundred" {
+    assert show("50%") == "0.5"
+    assert show("200+10%=") == "220"
+    assert show("200-10%=") == "180"
+    assert show("50*10%=") == "5"
+}
+
+test "backspace deletes the last character" {
+    assert show("123<") == "12"
+    assert show("123<<<") == "0"
+    assert show("1.5<") == "1."
+    assert show("5~<") == "0"
+    assert show("7+123<<=") == "8"
+    assert show("7+12<3=") == "20"
+    assert display(feed(Calc.start(), "7+<")) == "7"
+    assert history(feed(Calc.start(), "7+<")) == "7 +"
+}
+
+test "clear resets everything" {
+    let c = feed(Calc.start(), "12+7=c")
+    assert display(c) == "0"
+    assert history(c) == ""
+    assert pending(c) == 0
+}
+
+test "equals repeats the last operation" {
+    assert show("5+3==") == "11"
+    assert show("5+3===") == "14"
+    assert show("2*3==") == "18"
+}
+
+test "pressing an operator twice replaces it" {
+    assert show("5+*2=") == "10"
+    assert show("5+-2=") == "3"
+    assert show("5+=") == "10"
+    assert pending(feed(Calc.start(), "5+-")) == 2
+}
+
+test "starting a new number after equals drops the old history" {
+    let c = feed(Calc.start(), "2+3=")
+    assert display(c) == "5"
+    assert history(c) == "2 + 3 ="
+    let d = feed(c, "7")
+    assert display(d) == "7"
+    assert history(d) == ""
+    assert show("2+3=*2=") == "10"
+}
+
+test "negative zero never appears" {
+    assert show("5~*0=") == "0"
+    assert show("0~=") == "0"
+}
+
+test "scientific notation on overflow-free extremes" {
+    assert show("1/10000000=") == "1e-07"
+    assert show("1000000000000*1000=") == "1e+15"
+    assert show("999999999999*999999999999=") == "9.99999999998e+23"
+}
